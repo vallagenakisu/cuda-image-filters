@@ -1,0 +1,104 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# cuda-filters and runs tests/run_tests.sh, including stage 2 (every CUDA
+# filter checked against the CPU reference with --verify), on a simulated
+# NVIDIA H100 (https://github.com/pantheongpu/pantheonsim). A simulator cannot
+# reproduce hardware-specific behavior or timing, so it complements real-GPU
+# testing and does not replace it.
+#
+# A wrong-architecture run can print a VirtualGPU error and still exit 0, and
+# run_tests.sh skips stage 2 when it sees no device, so the job also checks
+# for skips, device errors and the simulator's kernel launch counters.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "src/**"
+      - "include/**"
+      - "kernels/**"
+      - "tests/**"
+      - "assets/sample.png"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: run_tests.sh (CUDA 12.6 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "12.6"
+
+      # 90-virtual embeds PTX only, which the simulator runs (the default is
+      # 'native', which needs a real card). The simulator needs a shared CUDA
+      # runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-12.6 \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build -j3 --target cuda-filters test_kernels
+
+      # BIN points at a small wrapper that keeps a copy of every cuda-filters
+      # run's stdout and stderr, so the verify lines and launch counters can be
+      # checked after run_tests.sh (which only prints them on a failure).
+      - name: Run tests/run_tests.sh
+        run: |
+          cat > "$RUNNER_TEMP/cuda-filters" <<'EOF'
+          #!/usr/bin/env bash
+          out=$(mktemp); err=$(mktemp)
+          "$GITHUB_WORKSPACE/build/cuda-filters" "$@" > "$out" 2> "$err"; rc=$?
+          cat "$out"; cat "$err" >&2
+          cat "$out" >> "$RUNNER_TEMP/filters-stdout.log"
+          cat "$err" >> "$RUNNER_TEMP/filters-stderr.log"
+          rm -f "$out" "$err"
+          exit $rc
+          EOF
+          chmod +x "$RUNNER_TEMP/cuda-filters"
+          : > "$RUNNER_TEMP/filters-stdout.log"; : > "$RUNNER_TEMP/filters-stderr.log"
+          rc=0
+          BIN="$RUNNER_TEMP/cuda-filters" TESTBIN=./build/test_kernels \
+            vgpu run --counters ./tests/run_tests.sh > run_tests.log 2> run_tests.err || rc=$?
+          cat run_tests.log
+          echo "--- cuda-filters stdout ---"; cat "$RUNNER_TEMP/filters-stdout.log"
+          echo "--- cuda-filters stderr (first 40 lines) ---"; head -n 40 "$RUNNER_TEMP/filters-stderr.log"
+          test "$rc" -eq 0 || { echo "::error::run_tests.sh exited with $rc"; tail -n 50 run_tests.err; exit 1; }
+          if grep -nE "FAIL|  skip  " run_tests.log ||
+             grep -nE "VirtualGPU error|no usable CUDA device|no CUDA device" run_tests.log run_tests.err \
+               "$RUNNER_TEMP/filters-stdout.log" "$RUNNER_TEMP/filters-stderr.log"; then
+            echo "::error::a test failed or was skipped, or the device was missing"; exit 1
+          fi
+          grep -q "^all tests passed$" run_tests.log
+          passes=$(grep -cP "^  \e\[32mpass\e\[0m  " run_tests.log)
+          verified=$(grep -cE "^verify  (exact match|within tolerance)" "$RUNNER_TEMP/filters-stdout.log")
+          launches=$(grep -c "\[vgpu\]\[counters\]" "$RUNNER_TEMP/filters-stderr.log")
+          echo "pass lines: $passes, verified GPU results: $verified, kernel launch counter lines: $launches"
+          grep "\[vgpu\]\[counters\]" "$RUNNER_TEMP/filters-stderr.log" | awk '{print $2}' | sort | uniq -c
+          grep -q "compute capability     9.0" "$RUNNER_TEMP/filters-stdout.log"
+          test "$passes" -eq 20
+          test "$verified" -eq 18
+          test "$launches" -eq 23
